@@ -1,0 +1,715 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#05080a">
+<title>6 ночей в лесу</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:#030506; font-family: Georgia, 'Times New Roman', serif; touch-action:none; }
+  canvas { display:block; width:100vw; height:100vh; }
+  #namePanel {
+    position:fixed; left:50%; top:52%; transform:translate(-50%,-50%); width:min(440px,82vw);
+    padding:18px; border:1px solid #6c765d; border-radius:10px; background:rgba(5,10,9,.96);
+    box-shadow:0 0 45px #000, inset 0 0 24px rgba(125,150,104,.08); display:none; z-index:5;
+  }
+  #namePanel label { display:block; color:#c8d0b9; font-size:15px; margin-bottom:10px; letter-spacing:1px; }
+  #nameInput { width:100%; padding:13px 12px; border-radius:5px; border:1px solid #58634c; outline:none; background:#111a16; color:#f0f0df; font:18px Georgia,serif; }
+  #nameInput:focus { border-color:#bdc99d; box-shadow:0 0 12px rgba(174,199,139,.22); }
+  #namePanel button { margin-top:12px; width:100%; padding:13px; background:#34432f; color:#f0f2df; border:1px solid #81906e; border-radius:5px; font: bold 15px Georgia,serif; letter-spacing:1px; }
+  #rotateNotice { display:none; position:fixed; inset:0; z-index:10; background:#030506; color:#d7dfc8; align-items:center; justify-content:center; text-align:center; padding:25px; font:18px Georgia,serif; }
+  @media (orientation:portrait) and (max-width: 900px) { #rotateNotice { display:flex; } }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Игра Шесть ночей в лесу"></canvas>
+<div id="namePanel">
+  <label for="nameInput">КАК ЗОВУТ ЛЕСНИКА?</label>
+  <input id="nameInput" maxlength="18" autocomplete="off" placeholder="Введи имя...">
+  <button id="nameContinue">ПРОДОЛЖИТЬ</button>
+</div>
+<div id="rotateNotice">Поверни телефон горизонтально, чтобы играть.<br><br>↻</div>
+<script>
+(() => {
+'use strict';
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const namePanel = document.getElementById('namePanel');
+const nameInput = document.getElementById('nameInput');
+const nameContinue = document.getElementById('nameContinue');
+
+const SAVE_KEY = 'sixNightsForest_v1';
+const defaultSave = { name:'', coins:0, bestNight:1, currentNight:1, completed:false, nightsSurvived:0, monsterEscapes:0 };
+let save = loadSave();
+let W=1280, H=720, dpr=1, scale=1, offX=0, offY=0;
+let state = 'menu';
+let lastFrame = 0;
+let elapsed = 0;
+let night = 1;
+let battery = 100;
+let lampOn = true;
+let flashlightOn = false;
+let doorClosed = false;
+let shuttersClosed = false;
+let standing = false;
+let cameraIndex = 0;
+let cameraInterference = 0;
+let monsterLoc = 'lair';
+let monsterMoveTimer = 8;
+let monsterThreatTimer = 0;
+let monsterAtEdgeSince = 0;
+let attackCooldown = 0;
+let doorKnocks = 0;
+let repairClicks = 0;
+let repairTime = 0;
+let outsideTimer = 0;
+let outsideEscapeTime = 0;
+let outsideThreat = false;
+let shake = 0;
+let flashAlpha = 0;
+let ambienceTimer = 5;
+let heartbeatPhase = 0;
+let gameMessage = '';
+let gameMessageTime = 0;
+let screenButtons = [];
+let lastTap = 0;
+let lookOffset = 0;
+let pointerActive = false;
+let pointerLastX = 0;
+let audioCtx = null;
+let masterGain = null;
+let windGain = null;
+let windSource = null;
+let ambientStarted = false;
+
+const CAMS = [
+  {id:'c1', name:'К1 · Вход в лес', desc:'Старая арка между елями'},
+  {id:'c2', name:'К2 · Тропа к реке', desc:'Узкая мокрая тропа'},
+  {id:'c3', name:'К3 · Берег реки', desc:'Мост и чёрная вода'},
+  {id:'c4', name:'К4 · Старая сторожка', desc:'Заброшенный домик'},
+  {id:'c5', name:'К5 · Лесная поляна', desc:'Валун и высокая трава'},
+  {id:'c6', name:'К6 · Обрыв', desc:'Край лесного склона'},
+  {id:'c7', name:'К7 · Возле домика', desc:'Крыльцо и поленница'},
+  {id:'lair', name:'Логово', desc:'Место, где оно спит'}
+];
+const ROUTE = ['lair','c1','c2','c3','c4','c5','c6','c7','door','window','yard'];
+const LOC_NAME = {lair:'Логово',c1:'Вход в лес',c2:'Тропа к реке',c3:'Берег реки',c4:'Старая сторожка',c5:'Лесная поляна',c6:'Обрыв',c7:'Возле домика',door:'У двери',window:'У окна',yard:'Во дворе'};
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const rand=(a,b)=>a+Math.random()*(b-a);
+function loadSave(){ try { return {...defaultSave, ...JSON.parse(localStorage.getItem(SAVE_KEY)||'{}')}; } catch(e){ return {...defaultSave}; } }
+function persist(){ try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch(e){} }
+function resize(){
+  dpr = Math.min(window.devicePixelRatio||1, 2);
+  const cssW = window.innerWidth, cssH = window.innerHeight;
+  canvas.width = Math.round(cssW*dpr); canvas.height = Math.round(cssH*dpr);
+  canvas.style.width = cssW+'px'; canvas.style.height = cssH+'px';
+  W = cssW; H = cssH;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+}
+window.addEventListener('resize', resize); resize();
+
+function ensureAudio(){
+  if(audioCtx) { if(audioCtx.state==='suspended') audioCtx.resume(); return; }
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if(!AC) return;
+    audioCtx = new AC();
+    masterGain = audioCtx.createGain(); masterGain.gain.value=.28; masterGain.connect(audioCtx.destination);
+    const len = audioCtx.sampleRate*2;
+    const buffer = audioCtx.createBuffer(1,len,audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for(let i=0;i<len;i++) data[i]=(Math.random()*2-1)*.22;
+    windSource = audioCtx.createBufferSource(); windSource.buffer=buffer; windSource.loop=true;
+    const filter=audioCtx.createBiquadFilter(); filter.type='lowpass'; filter.frequency.value=380;
+    windGain=audioCtx.createGain(); windGain.gain.value=.075;
+    windSource.connect(filter); filter.connect(windGain); windGain.connect(masterGain); windSource.start();
+    ambientStarted=true;
+  } catch(e) { audioCtx=null; }
+}
+function tone(freq=120, duration=.15, type='sine', volume=.12, slide=0){
+  if(!audioCtx || !masterGain) return;
+  try {
+    const o=audioCtx.createOscillator(), g=audioCtx.createGain();
+    o.type=type; o.frequency.setValueAtTime(freq,audioCtx.currentTime);
+    if(slide) o.frequency.exponentialRampToValueAtTime(Math.max(25,freq+slide),audioCtx.currentTime+duration);
+    g.gain.setValueAtTime(volume,audioCtx.currentTime); g.gain.exponentialRampToValueAtTime(.001,audioCtx.currentTime+duration);
+    o.connect(g); g.connect(masterGain); o.start(); o.stop(audioCtx.currentTime+duration+.02);
+  } catch(e){}
+}
+function sound(kind){
+  ensureAudio();
+  switch(kind){
+    case 'click': tone(430,.055,'square',.045,-140); break;
+    case 'step': tone(68,.12,'triangle',.09,-30); break;
+    case 'knock': tone(82,.24,'sine',.22,-22); setTimeout(()=>tone(65,.2,'sine',.16,-20),130); break;
+    case 'creak': tone(210,.55,'sawtooth',.055,-170); break;
+    case 'roar': tone(78,.9,'sawtooth',.23,-48); setTimeout(()=>tone(51,.55,'triangle',.16,-18),180); break;
+    case 'scare': tone(780,.12,'sawtooth',.24,-540); setTimeout(()=>tone(95,.8,'sawtooth',.3,-68),70); break;
+    case 'water': tone(190,.18,'sine',.035,80); break;
+    case 'static': tone(1050,.08,'square',.045,-500); break;
+    case 'heartbeat': tone(58,.12,'sine',.1,-12); setTimeout(()=>tone(52,.13,'sine',.09,-10),180); break;
+    case 'success': tone(440,.18,'sine',.1,160); setTimeout(()=>tone(660,.3,'sine',.1,180),160); break;
+  }
+}
+
+function setState(next){
+  state=next;
+  namePanel.style.display = state==='name' ? 'block' : 'none';
+  if(state==='name') { nameInput.value=save.name||''; setTimeout(()=>nameInput.focus(),80); }
+}
+function startNewGame(){
+  if(save.completed){ save.currentNight=1; save.completed=false; }
+  night=clamp(Number(save.currentNight)||1,1,6); elapsed=0; battery=100; lampOn=true; flashlightOn=false; doorClosed=false; shuttersClosed=false;
+  standing=false; cameraIndex=0; cameraInterference=0; monsterLoc='lair'; monsterMoveTimer=rand(7,10);
+  monsterThreatTimer=0; monsterAtEdgeSince=0; attackCooldown=0; doorKnocks=0; repairClicks=0; repairTime=0;
+  outsideTimer=0; outsideEscapeTime=0; outsideThreat=false; shake=0; gameMessage=''; gameMessageTime=0;
+  setState('instructions'); persist();
+}
+function beginNight(){
+  save.currentNight=night; persist();
+  elapsed=0; battery=100; lampOn=true; flashlightOn=false; doorClosed=false; shuttersClosed=false; standing=false;
+  monsterLoc='lair'; monsterMoveTimer=rand(7,10)-night*.3; monsterThreatTimer=0; monsterAtEdgeSince=0;
+  doorKnocks=0; repairClicks=0; repairTime=0; outsideTimer=0; outsideThreat=false;
+  setState('game'); sound('click');
+}
+function getHour(){ return clamp(Math.floor(elapsed/50),0,6); }
+function clockText(){ const h=getHour(); return ['12 AM','1 AM','2 AM','3 AM','4 AM','5 AM','6 AM'][h]; }
+function nightProgress(){ return clamp(elapsed/300,0,1); }
+function message(text, time=2.4){ gameMessage=text; gameMessageTime=time; }
+function moveMonster(){
+  if(elapsed<50 || monsterLoc==='yard') return;
+  const idx=ROUTE.indexOf(monsterLoc);
+  let next=ROUTE[Math.min(ROUTE.length-1,idx+1)];
+  if(monsterLoc==='door' || monsterLoc==='window') {
+    if(flashlightOn && battery>0){
+      const back=Math.max(1,idx-2); monsterLoc=ROUTE[back]; cameraInterference=1; sound('roar'); message('Что-то отступило в темноту...',2.5); monsterThreatTimer=0; return;
+    }
+    if((monsterLoc==='door' && doorClosed && battery>0) || (monsterLoc==='window' && shuttersClosed && battery>0)) {
+      monsterThreatTimer=0;
+      if(monsterLoc==='door' && night>=3 && Math.random()<.46 && attackCooldown<=0){
+        doorKnocks++; attackCooldown=22; setState('repair'); repairClicks=0; repairTime=7; sound('knock'); shake=5; message('ДВЕРЬ ДРОЖИТ! ЗАБЕЙ ГВОЗДЬ!');
+      } else { message('Снаружи кто-то скребёт по дереву...',2.5); }
+      return;
+    }
+    // Если вход не защищён, существо атакует после короткой паузы.
+    monsterThreatTimer += 1;
+    if(monsterThreatTimer>=(night>=5?4.5:6.5)) { loseGame(); return; }
+    return;
+  }
+  if(monsterLoc==='c7') next=Math.random()<.56?'door':'window';
+  else if(monsterLoc==='c6' && Math.random()<.25) next='c7';
+  else if(monsterLoc==='c4' && Math.random()<.22) next='c5';
+  monsterLoc=next;
+  monsterThreatTimer=0;
+  cameraInterference=1;
+  if(state==='cameras') sound('static');
+  if(monsterLoc==='door' || monsterLoc==='window') { monsterAtEdgeSince=elapsed; sound('creak'); }
+}
+function update(dt){
+  if(!['game','cameras','outside','repair'].includes(state)) return;
+  elapsed += dt;
+  if(elapsed>=300){ completeNight(); return; }
+  if(attackCooldown>0) attackCooldown=Math.max(0,attackCooldown-dt);
+  if(cameraInterference>0) cameraInterference=Math.max(0,cameraInterference-dt*.65);
+  if(shake>0) shake=Math.max(0,shake-dt*18);
+  if(flashAlpha>0) flashAlpha=Math.max(0,flashAlpha-dt*1.7);
+  if(gameMessageTime>0){ gameMessageTime-=dt; if(gameMessageTime<=0) gameMessage=''; }
+  // Потребление батареи. Базовый расход идёт всю ночь.
+  let drain=.05;
+  if(state==='cameras') drain+=.12;
+  if(lampOn) drain+=.10;
+  if(flashlightOn) drain+=.40;
+  if(doorClosed) drain+=.35;
+  if(shuttersClosed) drain+=.35;
+  battery=Math.max(0,battery-drain*dt);
+  if(battery<=0){
+    lampOn=false; flashlightOn=false; doorClosed=false; shuttersClosed=false;
+    if(state==='cameras') setState('game');
+    message('ЗАРЯД ИСЧЁРПАН. ВСЁ ОТКЛЮЧИЛОСЬ.',3);
+  }
+  if(elapsed>=50){
+    monsterMoveTimer-=dt;
+    if(monsterMoveTimer<=0){
+      moveMonster();
+      const speed=clamp(12.5-night*1.05,5.6,12);
+      monsterMoveTimer=rand(speed*.72,speed*1.18);
+    }
+  }
+  // Если оно уже у двери или окна, растёт угроза.
+  if(monsterLoc==='door' || monsterLoc==='window'){
+    if(flashlightOn && battery>0 && Math.random()<dt*.75){
+      const idx=ROUTE.indexOf(monsterLoc); monsterLoc=ROUTE[Math.max(1,idx-1)]; monsterThreatTimer=0;
+      cameraInterference=1; sound('roar'); message('Луч фонаря заставил его отступить.');
+    } else if((monsterLoc==='door' && !doorClosed) || (monsterLoc==='window' && !shuttersClosed)){
+      monsterThreatTimer+=dt;
+      if(monsterThreatTimer>(night>=5?7:10)){ loseGame(); return; }
+    }
+  } else { monsterThreatTimer=0; }
+  if(state==='repair'){
+    repairTime-=dt;
+    if(repairTime<=0){
+      doorClosed=false; monsterLoc='door'; monsterThreatTimer=6; setState('game'); shake=8; sound('scare'); message('ЗАСОВ НЕ ВЫДЕРЖАЛ!',2);
+    }
+  }
+  if(state==='outside'){
+    outsideTimer+=dt;
+    if(!outsideThreat && outsideTimer>rand(4,9)){
+      outsideThreat=true; outsideEscapeTime=3.2; sound('roar'); shake=4;
+      message('ОН ВО ДВОРЕ! БЕГИ!',3.2);
+    }
+    if(outsideThreat){ outsideEscapeTime-=dt; if(outsideEscapeTime<=0){ loseGame(); return; } }
+  }
+  ambienceTimer-=dt;
+  if(ambienceTimer<=0){
+    if(Math.random()<.6) sound('step'); else if(Math.random()<.5) sound('water'); else sound('creak');
+    ambienceTimer=rand(8,16)-night*.45;
+  }
+  const near = monsterLoc==='door'||monsterLoc==='window'||monsterLoc==='yard';
+  if(near){ heartbeatPhase-=dt; if(heartbeatPhase<=0){ sound('heartbeat'); heartbeatPhase=.95; } }
+}
+function completeNight(){
+  elapsed=300; save.coins += 50+10*night; save.nightsSurvived=(save.nightsSurvived||0)+1;
+  save.bestNight=Math.max(save.bestNight,Math.min(6,night+1));
+  save.currentNight=night>=6?1:night+1;
+  if(night>=6){ save.completed=true; persist(); setState('complete'); sound('success'); }
+  else { persist(); setState('nightEnd'); sound('success'); }
+}
+function loseGame(){
+  if(state==='lose'||state==='complete'||state==='nightEnd') return;
+  shake=22; flashAlpha=.9; sound('scare'); setState('lose');
+}
+function nextNight(){ night++; beginNight(); }
+
+// Canvas drawing helpers
+function rounded(x,y,w,h,r,fill,stroke){
+  ctx.beginPath(); ctx.roundRect(x,y,w,h,r);
+  if(fill){ctx.fillStyle=fill;ctx.fill();} if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();}
+}
+function text(str,x,y,size=18,color='#e7e8d8',align='left',font='Georgia'){
+  ctx.fillStyle=color; ctx.font=`${size}px ${font}, serif`; ctx.textAlign=align; ctx.textBaseline='middle'; ctx.fillText(str,x,y);
+}
+function button(id,label,x,y,w,h,opts={}){
+  const disabled=!!opts.disabled, active=!!opts.active;
+  const fill=disabled?'rgba(23,27,25,.72)':active?'rgba(86,108,69,.95)':'rgba(12,19,17,.92)';
+  rounded(x,y,w,h,7,fill,disabled?'#3b4238':active?'#c2d0a2':'#68755e');
+  ctx.fillStyle=disabled?'#74796d':'#e6ead8'; ctx.font=`${opts.bold?'bold ':''}${opts.font||Math.max(11,Math.min(17,h*.31))}px Georgia`;
+  ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(label,x+w/2,y+h/2);
+  if(!disabled) screenButtons.push({id,x,y,w,h});
+}
+function drawBackground(){
+  const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,'#020506');g.addColorStop(.5,'#101b19');g.addColorStop(1,'#020405');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  // moon
+  ctx.fillStyle='rgba(206,218,193,.08)';ctx.beginPath();ctx.arc(W*.78,H*.18,Math.min(W,H)*.115,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#c6cdbb';ctx.beginPath();ctx.arc(W*.78,H*.18,Math.min(W,H)*.048,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='rgba(20,26,23,.7)';ctx.beginPath();ctx.arc(W*.795,H*.16,Math.min(W,H)*.045,0,Math.PI*2);ctx.fill();
+  // distant spruce silhouettes
+  for(let i=0;i<26;i++){
+    const x=(i/25)*W+Math.sin(i*8.1)*15; const base=H*.67+Math.sin(i*2.7)*H*.035;
+    const ht=H*(.22+(i%6)*.045); const ww=H*(.07+(i%4)*.012);
+    ctx.fillStyle=i%2?'#07100e':'#091310';ctx.beginPath();ctx.moveTo(x,base-ht);ctx.lineTo(x-ww,base);ctx.lineTo(x+ww,base);ctx.closePath();ctx.fill();
+    ctx.fillStyle='#050b09';ctx.beginPath();ctx.moveTo(x,base-ht*.72);ctx.lineTo(x-ww*.9,base-ht*.18);ctx.lineTo(x+ww*.9,base-ht*.18);ctx.closePath();ctx.fill();
+  }
+  // fog bands
+  for(let j=0;j<4;j++){
+    const y=H*(.52+j*.12); const fog=ctx.createLinearGradient(0,y,0,y+H*.12);
+    fog.addColorStop(0,'rgba(155,171,155,0)');fog.addColorStop(.5,`rgba(143,158,143,${.035+j*.008})`);fog.addColorStop(1,'rgba(120,138,125,0)');
+    ctx.fillStyle=fog;ctx.fillRect(0,y,W,H*.12);
+  }
+}
+function drawVignette(){
+  const r=Math.max(W,H)*.78; const gr=ctx.createRadialGradient(W*.5,H*.48,Math.min(W,H)*.12,W*.5,H*.48,r);
+  gr.addColorStop(0,'rgba(0,0,0,0)');gr.addColorStop(1,'rgba(0,0,0,.72)');ctx.fillStyle=gr;ctx.fillRect(0,0,W,H);
+}
+function drawMonsterSilhouette(x,y,s=1,alpha=1){
+  ctx.save();ctx.globalAlpha=alpha;ctx.translate(x,y);ctx.scale(s,s);
+  // elongated body
+  ctx.fillStyle='#050606';
+  ctx.beginPath();ctx.moveTo(-25,-180);ctx.quadraticCurveTo(-42,-235,-5,-265);ctx.quadraticCurveTo(35,-245,30,-185);ctx.lineTo(42,-85);ctx.lineTo(20,-30);ctx.lineTo(8,-35);ctx.lineTo(2,-105);ctx.lineTo(-10,-35);ctx.lineTo(-28,-32);ctx.lineTo(-35,-125);ctx.closePath();ctx.fill();
+  // arms
+  ctx.lineWidth=15;ctx.strokeStyle='#050606';ctx.lineCap='round';ctx.beginPath();ctx.moveTo(-23,-190);ctx.lineTo(-58,-95);ctx.lineTo(-67,-20);ctx.moveTo(22,-190);ctx.lineTo(56,-92);ctx.lineTo(61,-14);ctx.stroke();
+  // skull face
+  ctx.fillStyle='#111412';ctx.beginPath();ctx.ellipse(0,-255,26,34,0,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#e4f1d9';ctx.shadowColor='#e9fff0';ctx.shadowBlur=15;ctx.beginPath();ctx.arc(-10,-260,4,0,Math.PI*2);ctx.arc(10,-260,4,0,Math.PI*2);ctx.fill();ctx.shadowBlur=0;
+  // antlers with mossy tips
+  ctx.strokeStyle='#0a0c0a';ctx.lineWidth=7;ctx.beginPath();ctx.moveTo(-12,-280);ctx.lineTo(-30,-318);ctx.lineTo(-52,-337);ctx.moveTo(-33,-315);ctx.lineTo(-34,-340);ctx.moveTo(-25,-327);ctx.lineTo(-5,-350);
+  ctx.moveTo(12,-280);ctx.lineTo(32,-318);ctx.lineTo(55,-339);ctx.moveTo(33,-315);ctx.lineTo(35,-341);ctx.moveTo(26,-328);ctx.lineTo(7,-350);ctx.stroke();
+  ctx.strokeStyle='#34422d';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(-43,-326);ctx.lineTo(-51,-334);ctx.moveTo(44,-328);ctx.lineTo(53,-337);ctx.stroke();
+  ctx.fillStyle='#d5ded0';ctx.beginPath();ctx.moveTo(-9,-230);ctx.lineTo(-4,-215);ctx.lineTo(1,-232);ctx.lineTo(7,-214);ctx.lineTo(11,-230);ctx.fill();
+  // claws
+  ctx.strokeStyle='#010202';ctx.lineWidth=5;ctx.beginPath();ctx.moveTo(-67,-18);ctx.lineTo(-74,-4);ctx.moveTo(-57,-18);ctx.lineTo(-60,-3);ctx.moveTo(61,-15);ctx.lineTo(68,-1);ctx.moveTo(51,-15);ctx.lineTo(54,0);ctx.stroke();
+  ctx.restore();
+}
+function drawRoom(){
+  const top=48, bottom=H-76, roomH=bottom-top;
+  // floor and wall perspective
+  const wall=ctx.createLinearGradient(0,top,0,bottom);wall.addColorStop(0,'#17211c');wall.addColorStop(.7,'#111814');wall.addColorStop(1,'#080d0b');ctx.fillStyle=wall;ctx.fillRect(0,top,W,roomH);
+  ctx.fillStyle='#080a09';ctx.beginPath();ctx.moveTo(0,bottom-roomH*.20);ctx.lineTo(W,bottom-roomH*.20);ctx.lineTo(W,bottom);ctx.lineTo(0,bottom);ctx.fill();
+  // wall logs
+  ctx.strokeStyle='rgba(71,84,67,.23)';ctx.lineWidth=3;
+  for(let y=top+20;y<bottom-roomH*.19;y+=30){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  for(let x=0;x<W;x+=95){ctx.beginPath();ctx.moveTo(x,top);ctx.lineTo(x,bottom-roomH*.19);ctx.stroke();}
+  // left window
+  const wx=W*.09, wy=top+roomH*.12, ww=W*.23, wh=roomH*.48;
+  rounded(wx-8,wy-8,ww+16,wh+16,4,'#281e16','#5b4b35');
+  const win=ctx.createLinearGradient(wx,wy,wx,wy+wh);win.addColorStop(0,'#08120f');win.addColorStop(.65,'#07100e');win.addColorStop(1,'#111c18');ctx.fillStyle=win;ctx.fillRect(wx,wy,ww,wh);
+  // forest outside the window
+  for(let i=0;i<7;i++){const x=wx+8+i*(ww-16)/6;ctx.fillStyle='#030806';ctx.beginPath();ctx.moveTo(x,wy+15);ctx.lineTo(x-ww*.1,wy+wh);ctx.lineTo(x+ww*.1,wy+wh);ctx.fill();}
+  ctx.strokeStyle='#514534';ctx.lineWidth=6;ctx.strokeRect(wx,wy,ww,wh);ctx.beginPath();ctx.moveTo(wx+ww/2,wy);ctx.lineTo(wx+ww/2,wy+wh);ctx.moveTo(wx,wy+wh*.52);ctx.lineTo(wx+ww,wy+wh*.52);ctx.stroke();
+  // curtains
+  ctx.fillStyle='#49402c';ctx.globalAlpha=.9;ctx.beginPath();ctx.moveTo(wx-6,wy-8);ctx.lineTo(wx+ww*.22,wy-8);ctx.lineTo(wx+ww*.17,wy+wh);ctx.lineTo(wx-6,wy+wh);ctx.fill();ctx.beginPath();ctx.moveTo(wx+ww*.78,wy-8);ctx.lineTo(wx+ww+6,wy-8);ctx.lineTo(wx+ww+6,wy+wh);ctx.lineTo(wx+ww*.84,wy+wh);ctx.fill();ctx.globalAlpha=1;
+  if(monsterLoc==='window' && !shuttersClosed){drawMonsterSilhouette(wx+ww*.56,wy+wh*.94,Math.min(ww,wh)/420,.92);}
+  if(shuttersClosed){ctx.fillStyle='#302a20';ctx.fillRect(wx,wy,ww,wh);ctx.strokeStyle='#61543c';ctx.lineWidth=3;for(let y=wy+8;y<wy+wh;y+=15){ctx.beginPath();ctx.moveTo(wx,y);ctx.lineTo(wx+ww,y);ctx.stroke();}}
+  // door on right
+  const dx=W*.77, dy=top+roomH*.10, dw=W*.14, dh=roomH*.72;
+  rounded(dx-7,dy-7,dw+14,dh+12,4,'#2a2118','#65533a');
+  const dg=ctx.createLinearGradient(dx,dy,dx+dw,dy);dg.addColorStop(0,'#261b13');dg.addColorStop(.5,'#483322');dg.addColorStop(1,'#211811');ctx.fillStyle=dg;ctx.fillRect(dx,dy,dw,dh);
+  ctx.strokeStyle='#120e0b';ctx.lineWidth=2;for(let i=1;i<5;i++){ctx.beginPath();ctx.moveTo(dx+7,dy+i*dh/5);ctx.lineTo(dx+dw-7,dy+i*dh/5);ctx.stroke();}
+  ctx.fillStyle='#b18c4b';ctx.beginPath();ctx.arc(dx+dw*.82,dy+dh*.53,5,0,Math.PI*2);ctx.fill();
+  if(doorClosed){ctx.fillStyle='#83734b';ctx.fillRect(dx-8,dy+dh*.5,dw+16,10);ctx.fillStyle='#b09a68';ctx.fillRect(dx+dw*.15,dy+dh*.5-5,dw*.7,20);}
+  if(monsterLoc==='door' && !doorClosed){drawMonsterSilhouette(dx+dw*.55,dy+dh*.98,.78,.95);}
+  if(monsterLoc==='door' && doorClosed){ctx.fillStyle='rgba(0,0,0,.45)';ctx.fillRect(dx,dy,dw,dh);}
+  // desk
+  const deskY=bottom-roomH*.22;
+  ctx.fillStyle='#302216';ctx.beginPath();ctx.moveTo(W*.2,deskY);ctx.lineTo(W*.75,deskY);ctx.lineTo(W*.83,deskY+roomH*.15);ctx.lineTo(W*.13,deskY+roomH*.15);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#5c4228';ctx.fillRect(W*.18,deskY,W*.62,roomH*.035);
+  ctx.fillStyle='#171d1a';ctx.fillRect(W*.37,deskY-roomH*.23,W*.25,roomH*.22);ctx.strokeStyle='#66715e';ctx.lineWidth=4;ctx.strokeRect(W*.37,deskY-roomH*.23,W*.25,roomH*.22);
+  for(let i=0;i<3;i++){ctx.fillStyle=['#253b32','#20312d','#1e2925'][i];ctx.fillRect(W*(.385+i*.075),deskY-roomH*.20,W*.065,roomH*.17);ctx.fillStyle='rgba(180,205,173,.2)';ctx.fillRect(W*(.39+i*.075),deskY-roomH*.18,W*.055,2);}
+  // keyboard, radio, mug, map
+  ctx.fillStyle='#111512';ctx.fillRect(W*.43,deskY+roomH*.012,W*.14,roomH*.035);
+  ctx.fillStyle='#5a4a32';ctx.fillRect(W*.66,deskY-roomH*.01,W*.07,roomH*.05);ctx.fillStyle='#111';ctx.fillRect(W*.67,deskY-roomH*.04,W*.05,roomH*.03);
+  ctx.fillStyle='#9d967d';ctx.beginPath();ctx.ellipse(W*.29,deskY+roomH*.02,10,7,0,0,Math.PI*2);ctx.fill();ctx.fillStyle='#292b25';ctx.fillRect(W*.285,deskY+roomH*.02,10,12);
+  // lamp glow and lamp
+  if(lampOn && battery>0){const rg=ctx.createRadialGradient(W*.72,deskY-roomH*.06,2,W*.72,deskY-roomH*.06,roomH*.48);rg.addColorStop(0,'rgba(245,185,91,.22)');rg.addColorStop(1,'rgba(245,185,91,0)');ctx.fillStyle=rg;ctx.fillRect(W*.4,top,W*.5,roomH);}
+  ctx.fillStyle='#241c13';ctx.fillRect(W*.70,deskY-roomH*.12,10,roomH*.11);ctx.fillStyle='#c9a35d';ctx.beginPath();ctx.ellipse(W*.705,deskY-roomH*.12,13,9,0,0,Math.PI*2);ctx.fill();
+  // paper calendar and map on wall
+  ctx.fillStyle='#aaa58b';ctx.fillRect(W*.43,top+roomH*.06,W*.095,roomH*.13);ctx.fillStyle='#27332a';ctx.fillRect(W*.44,top+roomH*.08,W*.075,roomH*.025);
+  ctx.strokeStyle='#8d967a';ctx.lineWidth=2;ctx.strokeRect(W*.58,top+roomH*.07,W*.13,roomH*.18);ctx.beginPath();ctx.moveTo(W*.60,top+roomH*.19);ctx.lineTo(W*.64,top+roomH*.12);ctx.lineTo(W*.68,top+roomH*.20);ctx.stroke();
+  // floor rug
+  ctx.fillStyle='#45201f';ctx.globalAlpha=.68;ctx.beginPath();ctx.moveTo(W*.25,bottom-roomH*.02);ctx.lineTo(W*.72,bottom-roomH*.02);ctx.lineTo(W*.82,bottom);ctx.lineTo(W*.15,bottom);ctx.closePath();ctx.fill();ctx.globalAlpha=1;
+  if(standing){
+    ctx.fillStyle='rgba(0,0,0,.12)';ctx.fillRect(0,top,W,roomH);
+    text('ТЫ СТОИШЬ ВНУТРИ ДОМИКА',W/2,top+23,Math.max(12,H*.022),'#cbd5bd','center');
+  }
+  // flashlight cone
+  if(flashlightOn && battery>0){const x=W*.53,y=H*.45;const fg=ctx.createRadialGradient(x,y,4,x,y,Math.min(W,H)*.52);fg.addColorStop(0,'rgba(224,235,202,.22)');fg.addColorStop(1,'rgba(224,235,202,0)');ctx.fillStyle=fg;ctx.fillRect(0,top,W,roomH);}
+  // vignette and grain
+  drawVignette();
+  if(Math.random()<.25){ctx.fillStyle='rgba(220,230,210,.025)';ctx.fillRect(Math.random()*W,Math.random()*H,rand(1,4),rand(1,3));}
+}
+function drawOutside(){
+  const top=48,bottom=H-76; drawBackground();
+  // porch/yard point of view
+  ctx.fillStyle='#070b09';ctx.beginPath();ctx.moveTo(0,bottom*.74);ctx.lineTo(W,bottom*.66);ctx.lineTo(W,bottom);ctx.lineTo(0,bottom);ctx.fill();
+  ctx.strokeStyle='#252e25';ctx.lineWidth=4;for(let i=0;i<11;i++){const x=i*W/10;ctx.beginPath();ctx.moveTo(x,bottom*.78);ctx.lineTo(x+rand(-12,12),bottom);ctx.stroke();}
+  // cabin facade behind
+  ctx.fillStyle='#211b14';ctx.fillRect(W*.25,top+H*.05,W*.5,H*.54);ctx.strokeStyle='#51402c';ctx.lineWidth=6;for(let y=top+H*.10;y<top+H*.55;y+=25){ctx.beginPath();ctx.moveTo(W*.25,y);ctx.lineTo(W*.75,y);ctx.stroke();}
+  ctx.fillStyle='#e7b56a';ctx.shadowColor='#f1c17e';ctx.shadowBlur=28;ctx.fillRect(W*.42,top+H*.18,W*.15,H*.22);ctx.shadowBlur=0;
+  ctx.fillStyle='#241c14';ctx.fillRect(W*.62,top+H*.12,W*.1,H*.46);ctx.fillStyle='#b08c4b';ctx.beginPath();ctx.arc(W*.69,top+H*.36,5,0,Math.PI*2);ctx.fill();
+  // porch steps
+  ctx.fillStyle='#3e3020';ctx.fillRect(W*.34,bottom-H*.12,W*.33,H*.035);ctx.fillRect(W*.37,bottom-H*.08,W*.27,H*.035);ctx.fillRect(W*.40,bottom-H*.04,W*.20,H*.035);
+  // logs and stump
+  ctx.fillStyle='#30241a';ctx.fillRect(W*.06,bottom-H*.12,W*.16,H*.045);ctx.fillRect(W*.08,bottom-H*.17,W*.15,H*.04);
+  ctx.fillStyle='#382817';ctx.fillRect(W*.83,bottom-H*.13,W*.045,H*.13);ctx.fillStyle='#72603b';ctx.fillRect(W*.84,bottom-H*.2,W*.02,H*.08);
+  if(outsideThreat){drawMonsterSilhouette(W*.76,bottom*.95,.95,1);}
+  drawVignette();
+}
+function drawTopHud(){
+  ctx.fillStyle='rgba(3,7,6,.9)';ctx.fillRect(0,0,W,48);
+  ctx.strokeStyle='#414c3d';ctx.beginPath();ctx.moveTo(0,48);ctx.lineTo(W,48);ctx.stroke();
+  // battery
+  const bx=18,by=14,bw=Math.min(145,W*.17),bh=19;
+  ctx.strokeStyle='#87947b';ctx.lineWidth=2;ctx.strokeRect(bx,by,bw,bh);ctx.fillStyle='#68775b';ctx.fillRect(bx+bw,by+5,5,9);
+  ctx.fillStyle=battery>35?'#9ab67d':battery>15?'#c6a25b':'#bd5c50';ctx.fillRect(bx+3,by+3,(bw-6)*battery/100,bh-6);
+  text(`${Math.ceil(battery)}%`,bx+bw+14,by+bh/2,15,'#e3e8d8','left');
+  text(`НОЧЬ ${night} / 6`,W*.63,24,16,'#c8d3bf','center');
+  text(clockText(),W-20,24,19,'#f0e7cb','right');
+  // time progress line
+  ctx.fillStyle='#263126';ctx.fillRect(0,46,W,2);ctx.fillStyle='#a8b98a';ctx.fillRect(0,46,W*nightProgress(),2);
+}
+function drawBottomControls(){
+  const barH=76, y=H-barH;ctx.fillStyle='rgba(3,6,5,.96)';ctx.fillRect(0,y,W,barH);ctx.strokeStyle='#4c5846';ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();
+  const margin=12,gap=7,bw=(W-margin*2-gap*5)/6,bh=Math.min(54,barH-15),by=y+(barH-bh)/2;
+  const controls=[
+    ['cams','КАМЕРЫ',state==='cameras',false],
+    ['stand',standing?'СЕСТЬ':'ВСТАТЬ',standing,false],
+    ['flash','ФОНАРИК',flashlightOn,false],
+    ['lamp','СВЕТ',lampOn,false],
+    ['door',doorClosed?'ДВЕРЬ ЗАКР.':'ДВЕРЬ',doorClosed,false],
+    ['shutters',shuttersClosed?'СТАВНИ ЗАКР.':'СТАВНИ',shuttersClosed,false]
+  ];
+  controls.forEach((c,i)=>button(c[0],c[1],margin+i*(bw+gap),by,bw,bh,{active:c[2],disabled:battery<=0&&['flash','lamp','door','shutters','cams'].includes(c[0]),font:Math.min(16,Math.max(10,bw*.115))}));
+}
+function drawMessage(){
+  if(!gameMessage||gameMessageTime<=0)return;
+  const w=Math.min(W*.78,600),h=42,x=(W-w)/2,y=58;
+  rounded(x,y,w,h,7,'rgba(8,12,10,.9)','#839072');text(gameMessage,W/2,y+h/2,Math.min(17,H*.027),'#f0e6c9','center');
+}
+function drawCameraView(){
+  // dark CCTV board
+  ctx.fillStyle='#030605';ctx.fillRect(0,0,W,H);
+  const side=Math.max(180,W*.245), pad=16, top=57, bottom=H-75;
+  ctx.fillStyle='#0d1411';ctx.fillRect(0,48,side,H-48);
+  text('КАМЕРЫ НАБЛЮДЕНИЯ',side/2,26,16,'#c5d0bc','center');
+  const cols=1, itemH=Math.max(31,(bottom-top-20)/8);
+  CAMS.forEach((cam,i)=>{
+    const y=top+i*itemH;
+    button('cam_'+i,cam.name,9,y,side-18,itemH-5,{active:cameraIndex===i,font:Math.min(14,itemH*.34)});
+  });
+  const vx=side+16,vy=top,vw=W-side-32,vh=bottom-top;
+  rounded(vx,vy,vw,vh,5,'#060a08','#69745e');
+  // selected cam environment backdrop
+  const selected=CAMS[cameraIndex];
+  const bg=ctx.createLinearGradient(vx,vy,vx,vy+vh);bg.addColorStop(0,'#07110f');bg.addColorStop(.65,'#101915');bg.addColorStop(1,'#030706');ctx.fillStyle=bg;ctx.fillRect(vx+3,vy+3,vw-6,vh-6);
+  // grayscale silhouettes/props
+  ctx.save();ctx.beginPath();ctx.rect(vx+3,vy+3,vw-6,vh-6);ctx.clip();
+  for(let i=0;i<12;i++){let x=vx+vw*(i/11)+Math.sin(i*5)*8;let h=vh*(.3+(i%5)*.08);ctx.fillStyle='#050807';ctx.beginPath();ctx.moveTo(x,vy+vh*.18);ctx.lineTo(x-vw*.06,vy+vh*.9);ctx.lineTo(x+vw*.06,vy+vh*.9);ctx.fill();}
+  if(cameraIndex===2){ctx.fillStyle='#222a25';ctx.fillRect(vx+vw*.08,vy+vh*.65,vw*.86,vh*.14);ctx.strokeStyle='#606860';ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(vx+vw*.12,vy+vh*.64);ctx.lineTo(vx+vw*.87,vy+vh*.64);ctx.stroke();}
+  if(cameraIndex===3){ctx.fillStyle='#171c18';ctx.fillRect(vx+vw*.35,vy+vh*.42,vw*.32,vh*.48);ctx.fillStyle='#252a25';ctx.fillRect(vx+vw*.45,vy+vh*.57,vw*.1,vh*.33);}
+  if(cameraIndex===4){ctx.fillStyle='#2b3027';ctx.beginPath();ctx.ellipse(vx+vw*.52,vy+vh*.84,vw*.14,vh*.12,0,0,Math.PI*2);ctx.fill();ctx.fillStyle='#121712';ctx.fillRect(vx+vw*.18,vy+vh*.75,vw*.62,vh*.25);}
+  if(cameraIndex===6){ctx.fillStyle='#252b24';ctx.fillRect(vx+vw*.28,vy+vh*.48,vw*.44,vh*.4);ctx.fillStyle='#b6aa79';ctx.fillRect(vx+vw*.42,vy+vh*.58,vw*.12,vh*.13);}
+  if(cameraIndex===7){ctx.fillStyle='#111814';ctx.beginPath();ctx.ellipse(vx+vw*.5,vy+vh*.75,vw*.2,vh*.2,0,0,Math.PI*2);ctx.fill();}
+  if(monsterLoc===selected.id){drawMonsterSilhouette(vx+vw*.54,vy+vh*.94,Math.min(vw,vh)/500,.9);}
+  ctx.restore();
+  // CCTV overlay
+  ctx.fillStyle='rgba(220,230,215,.08)';for(let y=vy+6;y<vy+vh;y+=4)ctx.fillRect(vx+4,y,vw-8,1);
+  text(selected.name,vx+17,vy+23,Math.min(19,H*.032),'#eef0e4','left');
+  text('REC ●',vx+vw-18,vy+23,15,'#c76b60','right');
+  text(selected.desc,vx+17,vy+48,Math.min(14,H*.023),'#a7b19f','left');
+  if(cameraInterference>0){
+    ctx.fillStyle=`rgba(225,230,220,${.13+Math.random()*.24})`;
+    for(let i=0;i<22;i++){let yy=vy+Math.random()*vh;ctx.fillRect(vx,yy,vw,rand(1,5));}
+    if(cameraInterference>.65 && Math.random()<.08) sound('static');
+  }
+  button('cam_exit','ВЫЙТИ ИЗ КАМЕР',W-190,H-65,174,48,{font:14});
+  text('СИГНАЛ НЕСТАБИЛЕН',vx+vw/2,vy+vh-19,11,'#768071','center');
+}
+function drawRepair(){
+  drawRoom();
+  ctx.fillStyle='rgba(0,0,0,.78)';ctx.fillRect(0,48,W,H-124);
+  const bw=Math.min(W*.68,620),bh=Math.min(H*.57,330),x=(W-bw)/2,y=(H-bh)/2;
+  rounded(x,y,bw,bh,10,'#111814','#a17b55');
+  text('ДВЕРЬ ВЫБИВАЮТ!',W/2,y+42,Math.min(28,H*.05),'#e4b78b','center');
+  text('БЫСТРО ЗАБЕЙ ГВОЗДЬ!',W/2,y+83,Math.min(18,H*.03),'#d8ddc8','center');
+  const total=5, bx=x+30, by=y+bh*.48, ww=bw-60, gap=8, each=(ww-gap*4)/5;
+  for(let i=0;i<5;i++){rounded(bx+i*(each+gap),by,each,28,4,i<repairClicks?'#81936c':'#292f28','#879178');}
+  text(`ОСТАЛОСЬ: ${Math.max(0,5-repairClicks)}`,W/2,by+54,15,'#eee1c7','center');
+  text(`Дверь продержится: ${Math.max(0,repairTime).toFixed(1)} сек`,W/2,by+83,13,'#b5bcae','center');
+  button('nail','ЗАБИТЬ ГВОЗДЬ',W/2-115,y+bh-70,230,52,{active:true,font:17,bold:true});
+}
+function drawMenu(){
+  drawBackground();
+  const titleY=H*.22;
+  text('6 НОЧЕЙ',W/2,titleY,Math.min(66,H*.105),'#e2e5d6','center');
+  text('В ЛЕСУ',W/2,titleY+Math.min(62,H*.09),Math.min(48,H*.075),'#a8b79a','center');
+  text('ОН УЖЕ ЗНАЕТ, ЧТО ТЫ ЗДЕСЬ',W/2,titleY+Math.min(112,H*.15),Math.min(14,H*.026),'#909a87','center');
+  const cardW=Math.min(W*.36,390),cardH=Math.min(H*.25,150),gap=24,cy=H*.57;
+  const x1=W/2-cardW-gap/2,x2=W/2+gap/2;
+  rounded(x1,cy,cardW,cardH,11,'rgba(13,22,17,.94)','#728266');
+  text('ВЫЖИВШИЙ',x1+cardW/2,cy+cardH*.39,Math.min(24,H*.04),'#e8eadb','center');
+  text('Играть за лесника',x1+cardW/2,cy+cardH*.67,Math.min(15,H*.025),'#b7c2ad','center');
+  screenButtons.push({id:'survivor',x:x1,y:cy,w:cardW,h:cardH});
+  rounded(x2,cy,cardW,cardH,11,'rgba(12,16,15,.87)','#4d554d');
+  text('МОНСТР',x2+cardW/2,cy+cardH*.39,Math.min(24,H*.04),'#aaaFA5','center');
+  text('Следующий этап разработки',x2+cardW/2,cy+cardH*.67,Math.min(14,H*.024),'#7f897f','center');
+  screenButtons.push({id:'monsterLocked',x:x2,y:cy,w:cardW,h:cardH});
+  text(`Лесник: ${save.name||'не выбран'}   ·   Монет: ${save.coins}`,W/2,H-52,Math.min(14,H*.024),'#9ca894','center');
+  button('stats','СТАТИСТИКА',W-126,H-42,112,32,{font:12});
+}
+function drawInstructions(){
+  drawBackground();const bw=Math.min(W*.78,760),bh=Math.min(H*.72,510),x=(W-bw)/2,y=(H-bh)/2;
+  rounded(x,y,bw,bh,10,'rgba(7,13,10,.97)','#65745b');
+  text('ИНСТРУКЦИЯ ЛЕСНИКА',W/2,y+38,Math.min(28,H*.045),'#e2e8d6','center');
+  const lines=[
+    'Твоя смена длится 5 минут: с 12 AM до 6 AM.',
+    'До 1 AM существо спит. Потом оно начнёт двигаться.',
+    'Следи за камерами, закрывай дверь и ставни, когда нужно.',
+    'Фонарик может заставить его отступить. Не трать заряд зря.',
+    'Встань, чтобы осмотреть окно, дверь или выйти во двор.',
+    'Во дворе при появлении твари сразу нажми «БЕГИ!»',
+    'Если дверь начнут выбивать — 5 раз нажми «ЗАБИТЬ ГВОЗДЬ».',
+    'Заряд ограничен. При 0% все системы отключатся.',
+    'С каждой ночью оно становится быстрее и опаснее.'
+  ];
+  const fs=Math.min(17,H*.027);let yy=y+89;
+  lines.forEach((line,i)=>{text('• '+line,x+30,yy+i*fs*1.55,fs,'#c1cbb8','left');});
+  text(`Лесник: ${save.name||'Без имени'}`,W/2,y+bh-72,14,'#929f8d','center');
+  button('begin','НАЧАТЬ НОЧЬ 1',W/2-120,y+bh-55,240,43,{active:true,font:16,bold:true});
+}
+function drawPause(){
+  if(state==='game')drawRoom(); else drawRoom();
+  ctx.fillStyle='rgba(0,0,0,.78)';ctx.fillRect(0,48,W,H-124);
+  rounded(W/2-190,H/2-135,380,270,10,'#101813','#69775d');
+  text('ПАУЗА',W/2,H/2-82,30,'#e5ead9','center');
+  button('resume','ПРОДОЛЖИТЬ',W/2-130,H/2-38,260,48,{active:true,font:16});
+  button('toMenu','В ГЛАВНОЕ МЕНЮ',W/2-130,H/2+24,260,45,{font:15});
+}
+function drawNightEnd(){
+  drawBackground();
+  text(`НОЧЬ ${night} ПРОЖИТА`,W/2,H*.34,Math.min(40,H*.065),'#e2e9d8','center');
+  text(`Награда: ${50+10*night} монет`,W/2,H*.48,Math.min(22,H*.035),'#c5d5a9','center');
+  text(`Всего монет: ${save.coins}`,W/2,H*.55,16,'#aeb9a5','center');
+  text('Лес затих. Но впереди ещё одна ночь.',W/2,H*.64,15,'#9aa593','center');
+  button('nextNight',`НАЧАТЬ НОЧЬ ${night+1}`,W/2-145,H*.73,290,54,{active:true,font:17,bold:true});
+  button('toMenu','В МЕНЮ',W/2-85,H*.83,170,38,{font:13});
+}
+function drawLose(){
+  drawBackground();
+  ctx.fillStyle='rgba(0,0,0,.35)';ctx.fillRect(0,0,W,H);
+  drawMonsterSilhouette(W/2,H*.86,Math.min(W,H)/430,1);
+  ctx.fillStyle='rgba(90,8,8,.23)';ctx.fillRect(0,0,W,H);
+  text('ТЫ НЕ ПЕРЕЖИЛ ЭТУ НОЧЬ',W/2,H*.20,Math.min(34,H*.056),'#e6d6c8','center');
+  text(`Ночь ${night} · ${clockText()}`,W/2,H*.29,17,'#c6b7a8','center');
+  button('retry','ПОПРОБОВАТЬ СНОВА',W/2-145,H*.78,290,52,{active:true,font:16,bold:true});
+  button('toMenu','В МЕНЮ',W/2-85,H*.87,170,36,{font:13});
+}
+function drawComplete(){
+  drawBackground();
+  text('ШЕСТЬ НОЧЕЙ ПОЗАДИ',W/2,H*.32,Math.min(39,H*.06),'#e0ead8','center');
+  text('Рассвет наконец коснулся леса.',W/2,H*.44,18,'#bdc9b3','center');
+  text(`Награда за последнюю ночь: ${50+10*night} монет`,W/2,H*.53,15,'#aaba9e','center');
+  text(`Всего монет: ${save.coins}`,W/2,H*.60,16,'#d2d8c8','center');
+  button('toMenu','В ГЛАВНОЕ МЕНЮ',W/2-140,H*.73,280,52,{active:true,font:16});
+  button('stats','СТАТИСТИКА',W/2-90,H*.83,180,38,{font:13});
+}
+function drawMonsterLocked(){
+  drawBackground();
+  text('РЕЖИМ МОНСТРА',W/2,H*.32,Math.min(37,H*.06),'#d5ddcd','center');
+  text('Этот режим будет добавлен на втором этапе.',W/2,H*.45,17,'#b2bdaa','center');
+  text('Сначала завершается и проверяется режим лесника.',W/2,H*.52,14,'#899584','center');
+  button('backMenu','НАЗАД',W/2-100,H*.68,200,48,{active:true,font:16});
+}
+function drawStats(){
+  drawBackground();
+  rounded(W*.18,H*.15,W*.64,H*.7,10,'rgba(7,13,10,.95)','#65745b');
+  text('СТАТИСТИКА',W/2,H*.25,30,'#e1e7d5','center');
+  const rows=[`Лесник: ${save.name||'не выбран'}`,`Монет: ${save.coins}`,`Лучшая ночь: ${save.bestNight} / 6`,`Ночей пережито: ${save.nightsSurvived}`,`Шесть ночей пройдены: ${save.completed?'да':'нет'}`];
+  rows.forEach((r,i)=>text(r,W*.28,H*.38+i*H*.075,Math.min(18,H*.03),'#c2cdbb','left'));
+  button('backMenu','НАЗАД',W/2-100,H*.75,200,45,{font:15});
+}
+function drawGame(){ if(state==='outside') drawOutside(); else { ctx.save(); ctx.translate(lookOffset,0); drawRoom(); ctx.restore(); } drawTopHud(); drawBottomControls();
+  if(state==='cameras')drawCameraView();
+  if(state==='repair')drawRepair();
+  if(state==='game' || state==='outside'){
+    if(standing){
+      const y=H-146;
+      button('inspectWindow','ОСМОТРЕТЬ ОКНО',12,y,Math.min(170,W*.20),40,{font:12});
+      button('inspectDoor','ОСМОТРЕТЬ ДВЕРЬ',Math.min(192,W*.23),y,Math.min(170,W*.20),40,{font:12});
+      button('goOutside','ВЫЙТИ ВО ДВОР',Math.min(372,W*.46),y,Math.min(160,W*.19),40,{font:12});
+    }
+    if(state==='outside'){
+      if(outsideThreat){button('run','БЕГИ!',W/2-90,H*.63,180,66,{active:true,font:24,bold:true});}
+      else {button('returnInside','ВЕРНУТЬСЯ В ДОМИК',W/2-125,H*.63,250,50,{active:true,font:15});}
+    }
+    button('pause','Ⅱ',W-54,55,40,34,{font:17});
+  }
+  if(state==='repair')button('pause','Ⅱ',W-54,55,40,34,{font:17});
+  drawMessage();
+}
+
+function render(){
+  screenButtons=[];
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,W,H);
+  ctx.save();
+  if(shake>0){ctx.translate(rand(-shake,shake),rand(-shake,shake));}
+  switch(state){
+    case 'menu':drawMenu();break;
+    case 'name':drawBackground();text('ПОДГОТОВКА К СМЕНЕ',W/2,H*.32,30,'#dfe7d5','center');text('Введи имя лесника в поле на экране.',W/2,H*.44,16,'#aeb9a5','center');button('nameContinueCanvas','ПРОДОЛЖИТЬ',W/2-120,H*.62,240,48,{active:true,font:16});break;
+    case 'instructions':drawInstructions();break;
+    case 'game':case 'cameras':case 'outside':case 'repair':drawGame();break;
+    case 'pause':drawPause();break;
+    case 'nightEnd':drawNightEnd();break;
+    case 'lose':drawLose();break;
+    case 'complete':drawComplete();break;
+    case 'monsterLocked':drawMonsterLocked();break;
+    case 'stats':drawStats();break;
+  }
+  if(flashAlpha>0){ctx.fillStyle=`rgba(235,242,221,${flashAlpha*.42})`;ctx.fillRect(0,0,W,H);}
+  ctx.restore();
+}
+function pointerPos(e){const r=canvas.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top};}
+function hitButton(x,y){for(let i=screenButtons.length-1;i>=0;i--){const b=screenButtons[i];if(x>=b.x&&x<=b.x+b.w&&y>=b.y&&y<=b.y+b.h)return b.id;}return null;}
+function onAction(id){
+  if(!id)return; sound('click');
+  switch(id){
+    case 'survivor':setState('name');break;
+    case 'monsterLocked':setState('monsterLocked');break;
+    case 'nameContinueCanvas':case 'nameContinue':commitName();break;
+    case 'begin':beginNight();break;
+    case 'cams': if(battery>0){setState(state==='cameras'?'game':'cameras');if(state==='cameras'){} } break;
+    case 'cam_exit':setState('game');break;
+    default:
+      if(id.startsWith('cam_')){cameraIndex=Number(id.slice(4));break;}
+      switch(id){
+        case 'stand':standing=!standing;message(standing?'Ты поднялся со стула.':'Ты снова за столом.');break;
+        case 'flash':if(battery>0){flashlightOn=!flashlightOn;if(flashlightOn)flashAlpha=.18;}break;
+        case 'lamp':if(battery>0)lampOn=!lampOn;break;
+        case 'door':if(battery>0){doorClosed=!doorClosed;sound('creak');}break;
+        case 'shutters':if(battery>0){shuttersClosed=!shuttersClosed;sound('creak');}break;
+        case 'inspectWindow':message(monsterLoc==='window'?'За стеклом мелькнуло что-то высокое...':'За окном только туман и ели.',2.5);if(monsterLoc==='window')shake=3;break;
+        case 'inspectDoor':message(monsterLoc==='door'?'Кто-то стоит прямо за дверью.':'Слышно, как ветер трогает засов.',2.5);if(monsterLoc==='door')shake=3;break;
+        case 'goOutside':outsideTimer=0;outsideThreat=false;setState('outside');sound('step');break;
+        case 'returnInside':setState('game');standing=true;break;
+        case 'run':if(outsideThreat){outsideThreat=false;outsideEscapeTime=0;outsideTimer=0;monsterLoc='c6';setState('game');standing=true;save.monsterEscapes++;persist();message('Ты успел добежать до двери!',2.5);sound('step');}break;
+        case 'nail':repairClicks++;sound('knock');if(repairClicks>=5){doorClosed=true;repairTime=0;monsterLoc='c7';monsterThreatTimer=0;setState('game');message('Дверь укреплена. Оно отступило.',2.5);sound('success');}break;
+        case 'pause':setState('pause');break;
+        case 'resume':setState('game');break;
+        case 'toMenu':case 'backMenu':setState('menu');persist();break;
+        case 'nextNight':nextNight();break;
+        case 'retry':startNewGame();break;
+        case 'stats':setState('stats');break;
+      }
+  }
+}
+function commitName(){
+  const val=(nameInput.value||'').trim().slice(0,18);
+  save.name=val||'Лесник';persist();startNewGame();
+}
+nameContinue.addEventListener('click',()=>{ensureAudio();commitName();});
+nameInput.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();commitName();}});
+canvas.addEventListener('pointerdown',e=>{
+  e.preventDefault();ensureAudio();const p=pointerPos(e);const id=hitButton(p.x,p.y);
+  if(id) onAction(id); else { pointerActive=true; pointerLastX=p.x; }
+},{passive:false});
+canvas.addEventListener('pointermove',e=>{
+  if(!pointerActive) return; const p=pointerPos(e); const dx=p.x-pointerLastX; pointerLastX=p.x;
+  if(state==='game' || state==='outside') lookOffset=clamp(lookOffset+dx,-W*.07,W*.07);
+});
+window.addEventListener('pointerup',()=>{pointerActive=false;});
+window.addEventListener('pointercancel',()=>{pointerActive=false;});
+window.addEventListener('keydown',e=>{
+  if(state==='name')return;
+  if(['ArrowLeft','ArrowRight',' ','ArrowUp','ArrowDown'].includes(e.key))e.preventDefault();
+  if(e.repeat)return;
+  switch(e.key.toLowerCase()){
+    case 'escape': if(state==='game'||state==='cameras'||state==='outside')setState('pause');else if(state==='pause')setState('game');break;
+    case '1':if(state==='game')onAction('cams');break;
+    case '2':if(state==='game')onAction('stand');break;
+    case 'f':if(state==='game')onAction('flash');break;
+    case 'l':if(state==='game')onAction('lamp');break;
+    case 'd':if(state==='game')onAction('door');break;
+    case 's':if(state==='game')onAction('shutters');break;
+    case 'arrowleft':case 'arrowright':
+      if(state==='cameras'){cameraIndex=clamp(cameraIndex+(e.key==='ArrowRight'?1:-1),0,7);sound('static');}
+      else if(state==='game' || state==='outside') lookOffset=clamp(lookOffset+(e.key==='ArrowRight'?-1:1)*W*.025,-W*.07,W*.07);
+      break;
+    case ' ':if(state==='outside'&&outsideThreat)onAction('run');break;
+    case 'enter':if(state==='instructions')beginNight();break;
+  }
+});
+
+function frame(ts){
+  const dt=lastFrame?Math.min(.05,(ts-lastFrame)/1000):0;lastFrame=ts;
+  update(dt);render();requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Small first-run hint for desktop keyboard users.
+if(!save.name) { /* name is requested after choosing the survivor card */ }
+})();
+</script>
+</body>
+</html>
